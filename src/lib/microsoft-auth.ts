@@ -355,7 +355,8 @@ export async function refreshAccessToken(
   clientId: string,
   clientSecret: string | undefined,
   tenantId: string = 'common',
-  cloudType: CloudType = 'global'
+  cloudType: CloudType = 'global',
+  scopes?: string[]
 ): Promise<{
   access_token: string;
   token_type: string;
@@ -369,6 +370,9 @@ export async function refreshAccessToken(
     refresh_token: refreshToken,
     client_id: clientId,
   });
+  if (scopes) {
+    params.set('scope', scopes.join(' '));
+  }
 
   return requestToken(
     `${cloudEndpoints.authority}/${tenantId}/oauth2/v2.0/token`,

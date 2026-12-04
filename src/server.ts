@@ -13,6 +13,7 @@ import { installToolSchemaRefNormalization } from './normalize-tool-schema.js';
 import GraphClient from './graph-client.js';
 import AuthManager, {
   buildScopesFromEndpoints,
+  getMissingAllowedScopes,
   parseAllowedScopes,
   resolveAuthScopes,
 } from './auth.js';
@@ -551,18 +552,30 @@ class MicrosoftGraphServer {
         null;
       const publicBase = publicUrlRaw ? new URL(publicUrlRaw).href.replace(/\/$/, '') : null;
 
+      const defaultGraphScopes = resolveAuthScopes(this.options);
+      const selectableScopes = parseAllowedScopes(process.env.MS365_MCP_OAUTH_SELECTABLE_SCOPES);
+      if (
+        selectableScopes !== undefined &&
+        (this.options.obo ||
+          selectableScopes.length === 0 ||
+          getMissingAllowedScopes(selectableScopes, defaultGraphScopes).length > 0)
+      ) {
+        throw new Error(
+          'MS365_MCP_OAUTH_SELECTABLE_SCOPES requires direct Graph OAuth and scopes covered by the default OAuth scopes.'
+        );
+      }
+
+      // OBO clients need a token for the MCP app itself.
+      const advertisedScopes = this.options.obo
+        ? [`${this.secrets!.clientId}/access_as_user`]
+        : [...new Set([...defaultGraphScopes, ...(selectableScopes ?? [])])];
+      const allowedOAuthScopes = new Set([...advertisedScopes, 'User.Read', 'offline_access']);
+
       // OAuth Authorization Server Discovery
       app.get('/.well-known/oauth-authorization-server', async (req, res) => {
         const protocol = req.secure ? 'https' : 'http';
         const requestOrigin = `${protocol}://${req.get('host')}`;
         const browserBase = publicBase ?? requestOrigin;
-
-        // Mirror the protected-resource handler below: in OBO mode both discovery
-        // docs must advertise the GUID-form resource scope, else RFC 8414 clients
-        // request raw Graph scopes and get a token the OBO exchange rejects (#516).
-        const scopes = this.options.obo
-          ? [`${this.secrets!.clientId}/access_as_user`]
-          : resolveAuthScopes(this.options);
 
         const metadata: Record<string, unknown> = {
           issuer: browserBase,
@@ -573,7 +586,7 @@ class MicrosoftGraphServer {
           grant_types_supported: ['authorization_code', 'refresh_token'],
           token_endpoint_auth_methods_supported: ['none'],
           code_challenge_methods_supported: ['S256'],
-          scopes_supported: scopes,
+          scopes_supported: advertisedScopes,
         };
 
         if (this.options.enableDynamicRegistration) {
@@ -589,18 +602,10 @@ class MicrosoftGraphServer {
         const requestOrigin = `${protocol}://${req.get('host')}`;
         const browserBase = publicBase ?? requestOrigin;
 
-        // OBO advertises the GUID-form scope (not api://...) — with a single
-        // app as both API and OBO client, the user token's aud is the app
-        // itself, and Azure only allows refreshing such self-tokens when the
-        // resource is the GUID-based App Identifier (AADSTS90009 otherwise).
-        const scopes = this.options.obo
-          ? [`${this.secrets!.clientId}/access_as_user`]
-          : resolveAuthScopes(this.options);
-
         res.json({
           resource: `${browserBase}/mcp`,
           authorization_servers: [browserBase],
-          scopes_supported: scopes,
+          scopes_supported: advertisedScopes,
           bearer_methods_supported: ['header'],
           resource_documentation: browserBase,
         });
@@ -688,6 +693,17 @@ class MicrosoftGraphServer {
           }
         });
 
+        const clientScopes = parseAllowedScopes(url.searchParams.get('scope') ?? undefined);
+        if (
+          selectableScopes !== undefined &&
+          clientScopes !== undefined &&
+          (clientScopes.length === 0 ||
+            clientScopes.some((scope) => !allowedOAuthScopes.has(scope)))
+        ) {
+          res.status(400).json({ error: 'invalid_scope' });
+          return;
+        }
+
         // Drop what this authorization makes obsolete, whichever leg follows:
         // entries past their retention window, and any earlier mapping for this
         // same challenge. /token sees the code but never the state, so it cannot
@@ -768,18 +784,18 @@ class MicrosoftGraphServer {
         //     access to data" consent line that fails in tenants where user
         //     consent for applications is restricted by policy (even when
         //     admin has pre-consented every scope).
-        const explicitAllowedScopes = parseAllowedScopes(this.options.allowedScopes);
-        const clientScope = microsoftAuthUrl.searchParams.get('scope');
-        const baseScopes =
-          explicitAllowedScopes !== undefined
-            ? resolveAuthScopes(this.options)
-            : clientScope
-              ? clientScope.split(/\s+/).filter(Boolean)
-              : buildScopesFromEndpoints(
-                  this.options.orgMode,
-                  this.options.enabledTools,
-                  this.options.readOnly
-                );
+        let baseScopes = defaultGraphScopes;
+        if (selectableScopes !== undefined && clientScopes !== undefined) {
+          baseScopes = clientScopes;
+        } else if (selectableScopes === undefined && this.options.allowedScopes === undefined) {
+          baseScopes = clientScopes?.length
+            ? clientScopes
+            : buildScopesFromEndpoints(
+                this.options.orgMode,
+                this.options.enabledTools,
+                this.options.readOnly
+              );
+        }
         const scopeSet = new Set([...baseScopes, 'User.Read', 'offline_access']);
         microsoftAuthUrl.searchParams.set('scope', Array.from(scopeSet).join(' '));
 
@@ -889,6 +905,17 @@ class MicrosoftGraphServer {
 
             res.json(result);
           } else if (body.grant_type === 'refresh_token') {
+            let refreshScopes: string[] | undefined;
+            if (selectableScopes !== undefined && body.scope !== undefined) {
+              const requested =
+                typeof body.scope === 'string' ? parseAllowedScopes(body.scope) : [];
+              if (!requested?.length || requested.some((scope) => !allowedOAuthScopes.has(scope))) {
+                res.status(400).json({ error: 'invalid_scope' });
+                return;
+              }
+              refreshScopes = [...new Set([...requested, 'User.Read'])];
+            }
+
             const tenantId = this.secrets?.tenantId || 'common';
             const clientId = this.secrets!.clientId;
             const clientSecret = this.secrets?.clientSecret;
@@ -905,7 +932,8 @@ class MicrosoftGraphServer {
               clientId,
               clientSecret,
               tenantId,
-              this.secrets!.cloudType
+              this.secrets!.cloudType,
+              refreshScopes
             );
             res.json(result);
           } else {

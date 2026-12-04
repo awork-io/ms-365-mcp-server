@@ -166,6 +166,15 @@ npx @softeria/ms-365-mcp-server \
 
 In HTTP mode, OAuth discovery advertises the effective filtered permissions so clients request the same consent surface. On-Behalf-Of mode (`--obo`) still advertises `api://<clientId>/access_as_user` for protected-resource metadata; `--allowed-scopes` does not override OBO.
 
+### Selecting scopes in HTTP OAuth
+
+For direct Graph OAuth over HTTP, set `MS365_MCP_OAUTH_SELECTABLE_SCOPES` to advertise
+narrower alternatives to the default scopes. For example, set it to `Mail.Read Calendars.Read`
+when the tool configuration already requires `Mail.ReadWrite Calendars.ReadWrite`.
+The alternatives must be covered by the default scopes. A client can request a subset of
+the advertised scopes at sign-in and send the same subset in the refresh request.
+Sign-in without a scope selection requests the deployment's default scopes.
+
 ### Requesting extra scopes
 
 `--allowed-scopes` only ever _narrows_ the token request. To request a Graph scope that no bundled tool needs — for example to drive an endpoint via `graph-batch` — use `--extra-scopes` (or `MS365_MCP_EXTRA_SCOPES`). These scopes are appended verbatim to the token request, on top of the tool-derived scopes.
