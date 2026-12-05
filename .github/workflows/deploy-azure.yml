@@ -29,7 +29,7 @@ jobs:
       RESOURCE_GROUP: awork-global
       APP_NAME: ms365-mcp
       PUBLIC_BASE_URL: https://ms365-mcp.awork.com
-      SELECTABLE_SCOPES: Mail.Read Calendars.Read
+      SELECTABLE_SCOPES: Mail.Read Calendars.Read Contacts.Read Files.Read.All Chat.Read
     steps:
       - uses: actions/checkout@v4
       - name: Check that this commit is current
@@ -103,17 +103,20 @@ jobs:
           status="$(curl --silent --show-error --max-time 30 --output /dev/null \
             --write-out '%{http_code}' --request POST "$PUBLIC_BASE_URL/mcp")"
           test "$status" = 401
-          status="$(curl --silent --show-error --max-time 30 --output /dev/null \
-            --dump-header "$RUNNER_TEMP/ms365-consent-headers" --write-out '%{http_code}' \
-            --get "$PUBLIC_BASE_URL/authorize" --data-urlencode 'response_type=code' \
-            --data-urlencode 'redirect_uri=https://app.awork.com/api/v1/agents/connectors/auth/callback' \
-            --data-urlencode 'scope=Mail.Read')"
-          test "$status" = 302
-          node -e '
-            const headers = require("node:fs").readFileSync(process.argv[1], "utf8");
-            const redirect = new URL(headers.match(/^location: (.+)$/im)[1]);
-            require("node:assert/strict").deepEqual(
-              redirect.searchParams.get("scope").split(" ").sort(),
-              ["Mail.Read", "User.Read", "offline_access"]
-            );
-          ' "$RUNNER_TEMP/ms365-consent-headers"
+          read -ra selectable_scopes <<< "$SELECTABLE_SCOPES"
+          for scope in "${selectable_scopes[@]}"; do
+            status="$(curl --silent --show-error --max-time 30 --output /dev/null \
+              --dump-header "$RUNNER_TEMP/ms365-consent-headers" --write-out '%{http_code}' \
+              --get "$PUBLIC_BASE_URL/authorize" --data-urlencode 'response_type=code' \
+              --data-urlencode 'redirect_uri=https://app.awork.com/api/v1/agents/connectors/auth/callback' \
+              --data-urlencode "scope=$scope")"
+            test "$status" = 302
+            node -e '
+              const headers = require("node:fs").readFileSync(process.argv[1], "utf8");
+              const redirect = new URL(headers.match(/^location: (.+)$/im)[1]);
+              require("node:assert/strict").deepEqual(
+                redirect.searchParams.get("scope").split(" ").sort(),
+                [process.argv[2], "User.Read", "offline_access"].sort()
+              );
+            ' "$RUNNER_TEMP/ms365-consent-headers" "$scope"
+          done
