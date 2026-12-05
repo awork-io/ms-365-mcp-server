@@ -6,6 +6,7 @@ import MicrosoftGraphServer from '../src/server.js';
 const expressMocks = vi.hoisted(() => {
   type Handler = (req: Record<string, unknown>, res: Record<string, unknown>) => unknown;
   const routes = new Map<string, Handler>();
+  const postRoutes = new Map<string, Handler>();
   const app: Record<string, ReturnType<typeof vi.fn>> = {};
   app.set = vi.fn(() => app);
   app.use = vi.fn(() => app);
@@ -13,7 +14,10 @@ const expressMocks = vi.hoisted(() => {
     routes.set(path, handler);
     return app;
   });
-  app.post = vi.fn(() => app);
+  app.post = vi.fn((path: string, ...handlers: Handler[]) => {
+    postRoutes.set(path, handlers[handlers.length - 1]);
+    return app;
+  });
   app.listen = vi.fn((...args: unknown[]) => {
     const callback = args.find((arg): arg is () => void => typeof arg === 'function');
     const port = typeof args[0] === 'number' ? args[0] : 0;
@@ -40,7 +44,7 @@ const expressMocks = vi.hoisted(() => {
     }
   );
 
-  return { app, express, routes };
+  return { app, express, routes, postRoutes };
 });
 
 const graphToolMocks = vi.hoisted(() => ({
@@ -101,7 +105,9 @@ async function startHttpServer(options: Record<string, unknown>) {
 
 describe('allowed scope HTTP behavior', () => {
   beforeEach(() => {
+    vi.stubEnv('MS365_MCP_OAUTH_SELECTABLE_SCOPES', undefined);
     expressMocks.routes.clear();
+    expressMocks.postRoutes.clear();
     graphToolMocks.registerDiscoveryTools.mockClear();
     graphToolMocks.registerGraphTools.mockClear();
     process.env.MS365_MCP_CLIENT_ID = 'test-client-id';
@@ -112,6 +118,8 @@ describe('allowed scope HTTP behavior', () => {
   });
 
   afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
     delete process.env.MS365_MCP_CLIENT_ID;
     delete process.env.MS365_MCP_TENANT_ID;
     delete process.env.MS365_MCP_CLIENT_SECRET;
@@ -168,6 +176,136 @@ describe('allowed scope HTTP behavior', () => {
     expect(scopes).toEqual(expect.arrayContaining(['Mail.Read', 'User.Read', 'offline_access']));
     expect(scopes).not.toContain('Calendars.Read');
   });
+
+  it('advertises selectable read scopes alongside the existing scopes in both metadata documents', async () => {
+    vi.stubEnv('MS365_MCP_OAUTH_SELECTABLE_SCOPES', 'Mail.Read');
+    await startHttpServer({ allowedScopes: 'Mail.ReadWrite' });
+    for (const path of [
+      '/.well-known/oauth-authorization-server',
+      '/.well-known/oauth-protected-resource',
+    ]) {
+      const res = mockResponse();
+      await expressMocks.routes.get(path)!(mockRequest(path), res);
+      expect(res.json).toHaveBeenCalledWith(
+        expect.objectContaining({ scopes_supported: ['Mail.ReadWrite', 'Mail.Read'] })
+      );
+    }
+  });
+
+  it.each([
+    ['Mail.Read', ['Mail.Read']],
+    ['Mail.Read Mail.ReadWrite', ['Mail.Read', 'Mail.ReadWrite']],
+    [undefined, ['Mail.ReadWrite', 'Calendars.Read']],
+  ])(
+    'forwards the selected scopes (%s) and keeps the existing default',
+    async (scope, expected) => {
+      vi.stubEnv('MS365_MCP_OAUTH_SELECTABLE_SCOPES', 'Mail.Read');
+      await startHttpServer({ allowedScopes: 'Mail.ReadWrite', extraScopes: 'Calendars.Read' });
+      const url = new URL('http://localhost:3000/authorize');
+      if (scope !== undefined) url.searchParams.set('scope', scope);
+      const res = mockResponse();
+      await expressMocks.routes.get('/authorize')!(mockRequest(url.pathname + url.search), res);
+      const redirect = new URL(res.redirect.mock.calls[0][0]);
+      expect(redirect.searchParams.get('scope')?.split(' ')).toEqual([
+        ...expected,
+        'User.Read',
+        'offline_access',
+      ]);
+    }
+  );
+
+  it.each(['scope=Mail.Send', 'scope=', 'scope=Mail.Read&scope=Mail.ReadWrite'])(
+    'rejects invalid authorize scope parameters (%s)',
+    async (query) => {
+      vi.stubEnv('MS365_MCP_OAUTH_SELECTABLE_SCOPES', 'Mail.Read');
+      await startHttpServer({ allowedScopes: 'Mail.ReadWrite' });
+      const res = mockResponse();
+      await expressMocks.routes.get('/authorize')!(mockRequest(`/authorize?${query}`), res);
+      expect(res.status).toHaveBeenCalledWith(400);
+      expect(res.json).toHaveBeenCalledWith({ error: 'invalid_scope' });
+      expect(res.redirect).not.toHaveBeenCalled();
+    }
+  );
+
+  it('rejects a configuration that would expand the default grant', async () => {
+    vi.stubEnv('MS365_MCP_OAUTH_SELECTABLE_SCOPES', 'Mail.ReadWrite');
+    await expect(startHttpServer({ allowedScopes: 'Mail.Read' })).rejects.toThrow(
+      'scopes covered by the default OAuth scopes'
+    );
+  });
+
+  it('rejects selectable scopes in OBO mode', async () => {
+    vi.stubEnv('MS365_MCP_OAUTH_SELECTABLE_SCOPES', 'Mail.Read');
+    process.env.MS365_MCP_CLIENT_SECRET = 'secret';
+    await expect(startHttpServer({ allowedScopes: 'Mail.ReadWrite', obo: true })).rejects.toThrow(
+      'requires direct Graph OAuth'
+    );
+  });
+
+  it('lets Microsoft redeem the code with the scopes requested at authorize', async () => {
+    vi.stubEnv('MS365_MCP_OAUTH_SELECTABLE_SCOPES', 'Mail.Read');
+    const token = { access_token: 'test-token', scope: 'Mail.Read User.Read' };
+    const fetchToken = vi.fn().mockResolvedValue(Response.json(token));
+    vi.stubGlobal('fetch', fetchToken);
+    await startHttpServer({ allowedScopes: 'Mail.ReadWrite' });
+    const res = mockResponse();
+    await expressMocks.postRoutes.get('/token')!(
+      {
+        ...mockRequest('/token'),
+        body: {
+          grant_type: 'authorization_code',
+          code: 'test-code',
+          redirect_uri: 'http://localhost:6274/oauth/callback',
+        },
+      },
+      res
+    );
+    const body = fetchToken.mock.calls[0][1].body as URLSearchParams;
+    expect(body.has('scope')).toBe(false);
+    expect(res.json).toHaveBeenCalledWith(token);
+  });
+
+  it.each([
+    ['Mail.Read', 'Mail.Read User.Read'],
+    [undefined, null],
+  ])('forwards the requested refresh scopes (%s)', async (scope, expected) => {
+    vi.stubEnv('MS365_MCP_OAUTH_SELECTABLE_SCOPES', 'Mail.Read');
+    const fetchToken = vi.fn().mockResolvedValue(Response.json({ access_token: 'test-token' }));
+    vi.stubGlobal('fetch', fetchToken);
+    await startHttpServer({ allowedScopes: 'Mail.ReadWrite' });
+    const res = mockResponse();
+    await expressMocks.postRoutes.get('/token')!(
+      {
+        ...mockRequest('/token'),
+        body: { grant_type: 'refresh_token', refresh_token: 'test-refresh', scope },
+      },
+      res
+    );
+    const body = fetchToken.mock.calls[0][1].body as URLSearchParams;
+    expect(body.get('scope')).toBe(expected);
+    expect(res.json).toHaveBeenCalledWith({ access_token: 'test-token' });
+  });
+
+  it.each([['Mail.Send'], [''], [['Mail.Read', 'Mail.ReadWrite']]])(
+    'rejects invalid refresh scopes (%j) before contacting Microsoft',
+    async (scope) => {
+      vi.stubEnv('MS365_MCP_OAUTH_SELECTABLE_SCOPES', 'Mail.Read');
+      const fetchToken = vi.fn();
+      vi.stubGlobal('fetch', fetchToken);
+      await startHttpServer({ allowedScopes: 'Mail.ReadWrite' });
+      const res = mockResponse();
+      await expressMocks.postRoutes.get('/token')!(
+        {
+          ...mockRequest('/token'),
+          body: { grant_type: 'refresh_token', refresh_token: 'test-refresh', scope },
+        },
+        res
+      );
+      expect(res.status).toHaveBeenCalledWith(400);
+      expect(res.json).toHaveBeenCalledWith({ error: 'invalid_scope' });
+      expect(fetchToken).not.toHaveBeenCalled();
+    }
+  );
 
   it('keeps OBO protected-resource metadata ahead of allowed scopes', async () => {
     process.env.MS365_MCP_CLIENT_SECRET = 'secret';

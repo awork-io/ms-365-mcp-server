@@ -24,6 +24,7 @@ import { createAttachmentHandler, createAttachmentUploadHandler } from './attach
 import { registerAuthTools } from './auth-tools.js';
 import AuthManager, {
   buildScopesFromEndpoints,
+  getMissingAllowedScopes,
   parseAllowedScopes,
   resolveAuthScopes,
 } from './auth.js';
@@ -785,18 +786,38 @@ class MicrosoftGraphServer {
       }
       const cimdEnabled = this.options.clientMetadataDocuments !== false;
 
+      const defaultGraphScopes = this.options.obo ? [] : resolveAuthScopes(this.options);
+      const selectableScopes = parseAllowedScopes(process.env.MS365_MCP_OAUTH_SELECTABLE_SCOPES);
+      if (
+        selectableScopes !== undefined &&
+        (this.options.obo ||
+          selectableScopes.length === 0 ||
+          getMissingAllowedScopes(selectableScopes, defaultGraphScopes).length > 0)
+      ) {
+        throw new Error(
+          'MS365_MCP_OAUTH_SELECTABLE_SCOPES requires direct Graph OAuth and scopes covered by the default OAuth scopes.'
+        );
+      }
+
+      // Both discovery documents use the GUID-form resource scope in OBO mode.
+      // Entra needs this form to refresh a token whose audience is the app itself.
+      const advertisedScopes = this.options.obo
+        ? [`${this.secrets!.clientId}/access_as_user`]
+        : [...new Set([...defaultGraphScopes, ...(selectableScopes ?? [])])];
+      const allowedOAuthScopes = new Set([...advertisedScopes, 'User.Read', 'offline_access']);
+      const parseScopeSelection = (value: unknown): string[] | undefined => {
+        const scopes = typeof value === 'string' ? parseAllowedScopes(value) : undefined;
+        if (scopes?.length && scopes.every((scope) => allowedOAuthScopes.has(scope))) {
+          return scopes;
+        }
+        return undefined;
+      };
+
       // OAuth Authorization Server Discovery
       app.get('/.well-known/oauth-authorization-server', async (req, res) => {
         const protocol = req.secure ? 'https' : 'http';
         const requestOrigin = `${protocol}://${req.get('host')}`;
         const browserBase = publicBase ?? requestOrigin;
-
-        // Mirror the protected-resource handler below: in OBO mode both discovery
-        // docs must advertise the GUID-form resource scope, else RFC 8414 clients
-        // request raw Graph scopes and get a token the OBO exchange rejects (#516).
-        const scopes = this.options.obo
-          ? [`${this.secrets!.clientId}/access_as_user`]
-          : resolveAuthScopes(this.options);
 
         const metadata: Record<string, unknown> = {
           issuer: browserBase,
@@ -807,7 +828,7 @@ class MicrosoftGraphServer {
           grant_types_supported: ['authorization_code', 'refresh_token'],
           token_endpoint_auth_methods_supported: ['none'],
           code_challenge_methods_supported: ['S256'],
-          scopes_supported: scopes,
+          scopes_supported: advertisedScopes,
         };
         // Only while DCR is on: a client that finds no registration endpoint
         // can still fall back to asking the user for a client ID.
@@ -825,18 +846,10 @@ class MicrosoftGraphServer {
         const requestOrigin = `${protocol}://${req.get('host')}`;
         const browserBase = publicBase ?? requestOrigin;
 
-        // OBO advertises the GUID-form scope (not api://...) — with a single
-        // app as both API and OBO client, the user token's aud is the app
-        // itself, and Azure only allows refreshing such self-tokens when the
-        // resource is the GUID-based App Identifier (AADSTS90009 otherwise).
-        const scopes = this.options.obo
-          ? [`${this.secrets!.clientId}/access_as_user`]
-          : resolveAuthScopes(this.options);
-
         res.json({
           resource: `${browserBase}/mcp`,
           authorization_servers: [browserBase],
-          scopes_supported: scopes,
+          scopes_supported: advertisedScopes,
           bearer_methods_supported: ['header'],
           resource_documentation: browserBase,
         });
@@ -945,12 +958,21 @@ class MicrosoftGraphServer {
           });
         }
 
-        // Forward parameters that Microsoft OAuth 2.0 v2.0 supports,
-        // but NOT code_challenge/code_challenge_method — we generate our own for Microsoft
+        const scopeParams = url.searchParams.getAll('scope');
+        const clientScope = scopeParams[0];
+        let selectedScopes: string[] | undefined;
+        if (selectableScopes !== undefined && scopeParams.length > 0) {
+          selectedScopes = scopeParams.length === 1 ? parseScopeSelection(clientScope) : undefined;
+          if (!selectedScopes) {
+            res.status(400).json({ error: 'invalid_scope' });
+            return;
+          }
+        }
+
+        // Scope and PKCE parameters are set separately below.
         const allowedParams = [
           'response_type',
           'redirect_uri',
-          'scope',
           'state',
           'response_mode',
           'prompt',
@@ -1064,26 +1086,25 @@ class MicrosoftGraphServer {
         //     access to data" consent line that fails in tenants where user
         //     consent for applications is restricted by policy (even when
         //     admin has pre-consented every scope).
-        const explicitAllowedScopes = parseAllowedScopes(this.options.allowedScopes);
-        const clientScope = microsoftAuthUrl.searchParams.get('scope');
         const clientScopes = (clientScope ?? '').split(/\s+/).filter(Boolean);
         // Under --obo the token must be for this app, not Graph, or the OBO
         // exchange cannot use it. So Graph scopes are never derived here, and
         // the relay scope is added if the client left it out. --allowed-scopes
         // still narrows the tool surface, nothing more (#697).
-        const baseScopes = this.options.obo
-          ? clientScopes.some((scope) => scope.endsWith('/access_as_user'))
+        let baseScopes = selectedScopes ?? defaultGraphScopes;
+        if (this.options.obo) {
+          baseScopes = clientScopes.some((scope) => scope.endsWith('/access_as_user'))
             ? clientScopes
-            : [`${clientId}/access_as_user`, ...clientScopes]
-          : explicitAllowedScopes !== undefined
-            ? resolveAuthScopes(this.options)
-            : clientScope
-              ? clientScopes
-              : buildScopesFromEndpoints(
-                  this.options.orgMode,
-                  this.options.enabledTools,
-                  this.options.readOnly
-                );
+            : [`${clientId}/access_as_user`, ...clientScopes];
+        } else if (selectableScopes === undefined && this.options.allowedScopes === undefined) {
+          baseScopes = clientScope
+            ? clientScopes
+            : buildScopesFromEndpoints(
+                this.options.orgMode,
+                this.options.enabledTools,
+                this.options.readOnly
+              );
+        }
         // Under --obo the client asks only for this app's own scope
         // (<clientId>/access_as_user), so the tool-derived Graph scopes never
         // reach the consent screen and the later OBO exchange for
@@ -1214,6 +1235,16 @@ class MicrosoftGraphServer {
 
             res.json(result);
           } else if (body.grant_type === 'refresh_token') {
+            let scope = this.oboRedemptionScope();
+            if (selectableScopes !== undefined && body.scope !== undefined) {
+              const selectedScopes = parseScopeSelection(body.scope);
+              if (!selectedScopes) {
+                res.status(400).json({ error: 'invalid_scope' });
+                return;
+              }
+              scope = [...new Set([...selectedScopes, 'User.Read'])].join(' ');
+            }
+
             const tenantId = this.secrets?.tenantId || 'common';
             const clientId = this.secrets!.clientId;
             const clientSecret = this.secrets?.clientSecret;
@@ -1231,7 +1262,7 @@ class MicrosoftGraphServer {
               clientSecret,
               tenantId,
               this.secrets!.cloudType,
-              this.oboRedemptionScope()
+              scope
             );
             res.json(result);
           } else {
