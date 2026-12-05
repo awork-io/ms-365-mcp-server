@@ -1,0 +1,119 @@
+name: Deploy Microsoft 365 MCP to Azure
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.repository == 'awork-io/ms-365-mcp-server' && github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/build.yml
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: ms365-mcp-production
+      cancel-in-progress: false
+    env:
+      ACR_NAME: awork
+      IMAGE_REPOSITORY: awork.azurecr.io/integrations/ms-365-mcp-server
+      RESOURCE_GROUP: awork-global
+      APP_NAME: ms365-mcp
+      PUBLIC_BASE_URL: https://ms365-mcp.awork.com
+      SELECTABLE_SCOPES: Mail.Read Calendars.Read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check that this commit is current
+        run: |
+          current_main="$(git ls-remote origin refs/heads/main | cut -f1)"
+          test "$GITHUB_SHA" = "$current_main"
+      - name: Log in to Azure with GitHub OIDC
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Build and push the image
+        id: image
+        run: |
+          az acr login --name "$ACR_NAME" --resource-group "$RESOURCE_GROUP"
+          image_tag="$IMAGE_REPOSITORY:$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          docker build --platform linux/amd64 --tag "$image_tag" .
+          docker push "$image_tag"
+          image_ref="$(docker image inspect "$image_tag" --format '{{index .RepoDigests 0}}')"
+          [[ "$image_ref" == "$IMAGE_REPOSITORY"@sha256:* ]]
+          [[ "${image_ref##*@sha256:}" =~ ^[a-f0-9]{64}$ ]]
+          printf 'ref=%s\n' "$image_ref" >> "$GITHUB_OUTPUT"
+      - name: Update the Container App
+        env:
+          IMAGE: ${{ steps.image.outputs.ref }}
+        run: |
+          current_main="$(git ls-remote origin refs/heads/main | cut -f1)"
+          test "$GITHUB_SHA" = "$current_main"
+          az containerapp update --resource-group "$RESOURCE_GROUP" --name "$APP_NAME" \
+            --container-name "$APP_NAME" --image "$IMAGE" \
+            --revision-suffix "gh-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+            --set-env-vars MS365_MCP_ENABLE_DCR=true "MS365_MCP_OAUTH_SELECTABLE_SCOPES=$SELECTABLE_SCOPES" \
+            --output none
+      - name: Verify the deployed revision
+        env:
+          IMAGE: ${{ steps.image.outputs.ref }}
+        run: |
+          revision="$APP_NAME--gh-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          for attempt in {1..60}; do
+            if az containerapp revision show --resource-group "$RESOURCE_GROUP" \
+              --name "$APP_NAME" --revision "$revision" --output json \
+              | jq -e --arg image "$IMAGE" --arg container "$APP_NAME" '
+                .properties.healthState == "Healthy" and .properties.trafficWeight == 100
+                and any(.properties.template.containers[]; .name == $container and .image == $image)
+              ' >/dev/null; then
+              printf 'Revision: `%s`\n\nImage: `%s`\n' "$revision" "$IMAGE" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            printf 'Waiting for %s (%s/60)\n' "$revision" "$attempt"
+            sleep 10
+          done
+          echo "The new revision did not become healthy with 100% traffic." >&2
+          exit 1
+      - name: Verify public health and OAuth discovery
+        run: |
+          curl --fail --silent --show-error --max-time 30 "$PUBLIC_BASE_URL/health" \
+            | jq -e '.status == "ok"'
+          curl --fail --silent --show-error --max-time 30 \
+            "$PUBLIC_BASE_URL/.well-known/oauth-authorization-server" \
+            | jq -e --arg base "$PUBLIC_BASE_URL" --arg scopes "$SELECTABLE_SCOPES" '
+              .issuer == $base and .registration_endpoint == ($base + "/register")
+              and ((($scopes | split(" ")) - .scopes_supported) == [])
+            '
+          curl --fail --silent --show-error --max-time 30 \
+            "$PUBLIC_BASE_URL/.well-known/oauth-protected-resource/mcp" \
+            | jq -e --arg base "$PUBLIC_BASE_URL" --arg scopes "$SELECTABLE_SCOPES" '
+              .resource == ($base + "/mcp") and .authorization_servers == [$base]
+              and ((($scopes | split(" ")) - .scopes_supported) == [])
+            '
+          status="$(curl --silent --show-error --max-time 30 --output /dev/null \
+            --write-out '%{http_code}' --request POST "$PUBLIC_BASE_URL/mcp")"
+          test "$status" = 401
+          status="$(curl --silent --show-error --max-time 30 --output /dev/null \
+            --dump-header "$RUNNER_TEMP/ms365-consent-headers" --write-out '%{http_code}' \
+            --get "$PUBLIC_BASE_URL/authorize" --data-urlencode 'response_type=code' \
+            --data-urlencode 'redirect_uri=https://app.awork.com/api/v1/agents/connectors/auth/callback' \
+            --data-urlencode 'scope=Mail.Read')"
+          test "$status" = 302
+          node -e '
+            const headers = require("node:fs").readFileSync(process.argv[1], "utf8");
+            const redirect = new URL(headers.match(/^location: (.+)$/im)[1]);
+            require("node:assert/strict").deepEqual(
+              redirect.searchParams.get("scope").split(" ").sort(),
+              ["Mail.Read", "User.Read", "offline_access"]
+            );
+          ' "$RUNNER_TEMP/ms365-consent-headers"
